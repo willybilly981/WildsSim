@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -17,6 +17,12 @@ pub struct Simulator {
     pub view: ViewConfig,
     pub file: FileOperation,
     searcher: Option<Searcher>,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CharmReplaceSummary {
+    pub removed_my_sets: usize,
+    pub removed_cludes: usize,
 }
 
 impl Simulator {
@@ -389,6 +395,64 @@ impl Simulator {
         Ok(())
     }
 
+    pub fn replace_charms(&mut self, mut charms: Vec<Equipment>) -> SimResult<CharmReplaceSummary> {
+        for charm in &charms {
+            if let Some(name) = duplicate_skill_name(charm) {
+                return Err(SimError(format!("スキル {} が重複しています。", name)));
+            }
+        }
+        let referenced_names: HashSet<String> = self
+            .masters
+            .my_sets
+            .iter()
+            .map(|set| set.charm.name.clone())
+            .chain(self.masters.cludes.iter().map(|clude| clude.name.clone()))
+            .collect();
+        preserve_imported_charm_names(
+            &self.masters.additional_charms,
+            &mut charms,
+            &referenced_names,
+        );
+        let uppers = calc_charm_uppers(&self.masters.decos, &charms, &self.logic)?;
+        for (charm, upper) in charms.iter_mut().zip(uppers) {
+            charm.upper = upper;
+        }
+
+        let imported_names: HashSet<String> =
+            charms.iter().map(|charm| charm.name.clone()).collect();
+        let removed_names: HashSet<String> = self
+            .masters
+            .additional_charms
+            .iter()
+            .filter(|charm| !imported_names.contains(&charm.name))
+            .map(|charm| charm.name.clone())
+            .collect();
+        let mut my_sets = self.masters.my_sets.clone();
+        let old_my_set_count = my_sets.len();
+        my_sets.retain(|set| !removed_names.contains(&set.charm.name));
+        let mut cludes = self.masters.cludes.clone();
+        let old_clude_count = cludes.len();
+        cludes.retain(|clude| !removed_names.contains(&clude.name));
+
+        if my_sets.len() != old_my_set_count {
+            self.file.save_my_set_csv(&my_sets)?;
+            self.file.save_artian_csv(&self.masters.artians, &my_sets)?;
+        }
+        if cludes.len() != old_clude_count {
+            self.file.save_clude_csv(&cludes)?;
+        }
+        self.file.save_additional_charm_csv(&charms, &my_sets)?;
+
+        let summary = CharmReplaceSummary {
+            removed_my_sets: old_my_set_count - my_sets.len(),
+            removed_cludes: old_clude_count - cludes.len(),
+        };
+        self.masters.additional_charms = charms;
+        self.masters.my_sets = my_sets;
+        self.masters.cludes = cludes;
+        Ok(summary)
+    }
+
     pub fn delete_charm(&mut self, name: &str) -> SimResult<()> {
         if !self
             .masters
@@ -516,6 +580,53 @@ fn duplicate_skill_name(equip: &Equipment) -> Option<&str> {
         .iter()
         .find(|skill| !seen.insert(skill.name.as_str()))
         .map(|skill| skill.name.as_str())
+}
+
+type CharmIdentity = (Vec<(String, i32)>, Vec<(i32, i32)>);
+
+fn charm_identity(charm: &Equipment) -> CharmIdentity {
+    let mut skills = charm
+        .skills
+        .iter()
+        .map(|skill| (skill.name.clone(), skill.level))
+        .collect::<Vec<_>>();
+    skills.sort();
+    let mut slots = [
+        (charm.slot1, charm.slot_type1),
+        (charm.slot2, charm.slot_type2),
+        (charm.slot3, charm.slot_type3),
+    ]
+    .into_iter()
+    .filter(|(size, _)| *size > 0)
+    .collect::<Vec<_>>();
+    slots.sort();
+    (skills, slots)
+}
+
+fn preserve_imported_charm_names(
+    existing: &[Equipment],
+    imported: &mut [Equipment],
+    referenced: &HashSet<String>,
+) {
+    let mut names: HashMap<CharmIdentity, VecDeque<String>> = HashMap::new();
+    for charm in existing {
+        names
+            .entry(charm_identity(charm))
+            .or_default()
+            .push_back(charm.name.clone());
+    }
+    for candidates in names.values_mut() {
+        let mut ordered = candidates.iter().cloned().collect::<Vec<_>>();
+        ordered.sort_by_key(|name| !referenced.contains(name));
+        *candidates = ordered.into_iter().collect();
+    }
+    for charm in imported {
+        if let Some(candidates) = names.get_mut(&charm_identity(charm)) {
+            if let Some(name) = candidates.pop_front() {
+                charm.name = name;
+            }
+        }
+    }
 }
 
 fn calc_charm_uppers(

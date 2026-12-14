@@ -542,3 +542,91 @@ fn charm_search_impl() {
     .unwrap();
     assert!(result.is_empty());
 }
+
+#[test]
+fn parse_exported_talismans_slots() {
+    let (_root, simulator) = setup();
+    let text = "防具スキル,2,つよ防具スキル全,1,,0,3,2,0,1,0,0\n";
+    let charms = parse_exported_talismans(text, simulator.masters.skill_lookup(), 3, 3).unwrap();
+    assert_eq!(charms.len(), 1);
+    let charm = &charms[0];
+    assert_eq!(charm.skills.len(), 2);
+    assert_eq!(charm.skills[0].name, "防具スキル");
+    assert_eq!(charm.skills[0].level, 2);
+    assert_eq!(charm.skills[1].name, "つよ防具スキル全");
+    assert_eq!((charm.slot1, charm.slot_type1), (1, 1));
+    assert_eq!((charm.slot2, charm.slot_type2), (3, 0));
+    assert_eq!((charm.slot3, charm.slot_type3), (2, 0));
+}
+
+#[test]
+fn parse_exported_talismans_rejects_malformed_rows() {
+    let (_root, simulator) = setup();
+    let lookup = simulator.masters.skill_lookup();
+    assert!(parse_exported_talismans("", lookup, 3, 3).is_err());
+    assert!(parse_exported_talismans("防具スキル,2,,0,,0,3,2,0,1,0\n", lookup, 3, 3).is_err());
+    assert!(parse_exported_talismans("防具スキル,2,,0,,0,3,x,0,1,0,0\n", lookup, 3, 3).is_err());
+    assert!(parse_exported_talismans("防具スキル,2,,0,,0,3,2,1,1,0,0\n", lookup, 3, 3).is_err());
+    assert!(parse_exported_talismans("防具スキル,2,,0,,0,4,0,0,0,0,0\n", lookup, 3, 3).is_err());
+    assert!(parse_exported_talismans("防具スキル,0,,0,,0,1,0,0,0,0,0\n", lookup, 3, 3).is_err());
+    assert!(parse_exported_talismans("防具スキル,-1,,0,,0,1,0,0,0,0,0\n", lookup, 3, 3).is_err());
+    assert!(parse_exported_talismans(",2,,0,,0,1,0,0,0,0,0\n", lookup, 3, 3).is_err());
+    assert!(
+        parse_exported_talismans("防具スキル,2,防具スキル,1,,0,1,0,0,0,0,0\n", lookup, 3, 3)
+            .is_err()
+    );
+    assert!(parse_exported_talismans(
+        "防具スキル,2,つよ防具スキル全,1,武器スキル,1,1,0,0,0,0,0\n",
+        lookup,
+        2,
+        3
+    )
+    .is_err());
+}
+
+#[test]
+fn replace_charms_preserves_matching_ids_and_removes_stale_references() {
+    let (root, mut simulator) = setup();
+    let kept_id = "e0b2395f-5dff-419a-997b-d80218ef647a";
+    let stale = simulator.masters.additional_charms[1].clone();
+    let mut stale_set = EquipSet::new();
+    stale_set.charm = stale.clone();
+    simulator.masters.my_sets.push(stale_set);
+    simulator.masters.cludes.push(Clude {
+        name: stale.name.clone(),
+        kind: CludeKind::Exclude,
+    });
+    let old_my_set_count = simulator.masters.my_sets.len();
+    let old_clude_count = simulator.masters.cludes.len();
+
+    let imported = parse_exported_talismans(
+        ",0,,0,,0,3,2,1,0,0,0\n",
+        simulator.masters.skill_lookup(),
+        3,
+        3,
+    )
+    .unwrap();
+    let summary = simulator.replace_charms(imported).unwrap();
+
+    assert_eq!(simulator.masters.additional_charms.len(), 1);
+    assert_eq!(simulator.masters.additional_charms[0].name, kept_id);
+    assert_eq!(summary.removed_my_sets, 1);
+    assert_eq!(summary.removed_cludes, 1);
+    assert_eq!(simulator.masters.my_sets.len(), old_my_set_count - 1);
+    assert_eq!(simulator.masters.cludes.len(), old_clude_count - 1);
+    assert!(simulator
+        .masters
+        .my_sets
+        .iter()
+        .any(|set| set.charm.name == kept_id));
+    assert!(!simulator
+        .masters
+        .cludes
+        .iter()
+        .any(|clude| clude.name == stale.name));
+
+    let reloaded = Simulator::load(&root.path).unwrap();
+    assert_eq!(reloaded.masters.additional_charms.len(), 1);
+    assert_eq!(reloaded.masters.additional_charms[0].name, kept_id);
+    assert_eq!(reloaded.masters.my_sets.len(), old_my_set_count - 1);
+}

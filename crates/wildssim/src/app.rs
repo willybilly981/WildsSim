@@ -9,6 +9,7 @@ use eframe::egui;
 use simmodel::parse_util::parse_i32;
 use simmodel::*;
 
+const APP_VERSION: &str = "20260904.0";
 const SEARCH_WEAPON: &str = "指定しない(全武器から検索する)";
 const SLOT_ONLY: &str = "武器はスロットのみ指定";
 const CALC_WEAPON: &str = "武器も計算に含める";
@@ -88,12 +89,20 @@ struct Job {
     indeterminate: bool,
 }
 
+#[derive(Clone)]
+struct CharmImport {
+    source: PathBuf,
+    charms: Vec<Equipment>,
+    unknown_skills: Vec<String>,
+}
+
 enum ConfirmAction {
     ResetCondition,
     DeleteCharm(String),
     DeleteArtian(String),
     DeleteMySet(usize),
     DeleteMyCondition(usize),
+    ImportCharms(CharmImport),
 }
 
 struct ConfirmDialog {
@@ -130,6 +139,7 @@ enum Action {
     CancelRenameCondition,
     DeleteMyCondition(usize),
     AddCharm,
+    ImportCharms,
     DeleteCharm(String),
     MoveCharm(usize, usize),
     SetCharmSkillName(usize, String),
@@ -979,6 +989,7 @@ impl App {
                 });
             }
             Action::AddCharm => self.add_charm(),
+            Action::ImportCharms => self.prepare_charm_import(),
             Action::DeleteCharm(name) => self.delete_charm_prompt(&name),
             Action::MoveCharm(from, to) => {
                 self.clude_rows = None;
@@ -1116,6 +1127,7 @@ impl App {
             ConfirmAction::DeleteArtian(_) => "アーティア武器削除".to_string(),
             ConfirmAction::DeleteMySet(_) => "マイセット削除".to_string(),
             ConfirmAction::DeleteMyCondition(_) => "マイ検索条件削除".to_string(),
+            ConfirmAction::ImportCharms(_) => "護石インポート".to_string(),
         }
     }
 
@@ -1155,6 +1167,26 @@ impl App {
             }
             ConfirmAction::DeleteMyCondition(_) => {
                 "マイ検索条件を削除します。\nよろしいですか？".to_string()
+            }
+            ConfirmAction::ImportCharms(import) => {
+                let file_name = import
+                    .source
+                    .file_name()
+                    .map(|name| name.to_string_lossy().to_string())
+                    .unwrap_or_else(|| import.source.display().to_string());
+                let mut message = format!(
+                    "{} から {} 件の護石を読み込みました。\n現在の追加護石 {} 件は置き換えられます。\n削除対象の護石を使うマイセットと除外・固定設定も削除されます。\nよろしいですか？",
+                    file_name,
+                    import.charms.len(),
+                    self.sim.masters.additional_charms.len()
+                );
+                if !import.unknown_skills.is_empty() {
+                    message.push_str(&format!(
+                        "\n警告: マスタに無いスキルがあります。: {}",
+                        import.unknown_skills.join(", ")
+                    ));
+                }
+                message
             }
         }
     }
@@ -1224,6 +1256,43 @@ impl App {
                     Err(error) => format!("エラー: {}", error),
                 };
             }
+            ConfirmAction::ImportCharms(import) => {
+                if self.busy() {
+                    self.status = "エラー: 検索処理中は護石をインポートできません".to_string();
+                } else {
+                    let count = import.charms.len();
+                    let unknown_count = import.unknown_skills.len();
+                    self.clude_rows = None;
+                    self.status = match self.sim.replace_charms(import.charms) {
+                        Ok(summary) => {
+                            self.sim.take_searcher();
+                            self.results.clear();
+                            self.selected_result = None;
+                            self.remaining = false;
+                            self.no_result = false;
+                            let mut status = format!("護石インポート完了：{}件", count);
+                            if summary.removed_my_sets > 0 {
+                                status.push_str(&format!(
+                                    "、マイセット{}件を削除",
+                                    summary.removed_my_sets
+                                ));
+                            }
+                            if summary.removed_cludes > 0 {
+                                status.push_str(&format!(
+                                    "、除外・固定{}件を削除",
+                                    summary.removed_cludes
+                                ));
+                            }
+                            if unknown_count > 0 {
+                                status.push_str(&format!("、不明なスキル{}種", unknown_count));
+                            }
+                            status
+                        }
+                        Err(error) => format!("エラー: {}", error),
+                    };
+                    self.reset_my_selection();
+                }
+            }
         }
         if let Some(index) = self.my_selected {
             if let Some(set) = self.sim.masters.my_sets.get(index) {
@@ -1238,6 +1307,64 @@ impl App {
         } else {
             Some(0)
         };
+    }
+
+    fn prepare_charm_import(&mut self) {
+        if self.busy() || self.confirm.is_some() {
+            return;
+        }
+        let path = rfd::FileDialog::new()
+            .add_filter("護石エクスポート", &["txt"])
+            .set_file_name("Exported_Talismans.txt")
+            .pick_file();
+        let Some(path) = path else {
+            return;
+        };
+        let text = match simmodel::file_operation::read_text(&path) {
+            Ok(text) => text,
+            Err(error) => {
+                self.status = format!(
+                    "エラー: ファイル {} の読み込みに失敗しました。: {}",
+                    path.display(),
+                    error
+                );
+                return;
+            }
+        };
+        let charms = match parse_exported_talismans(
+            &text,
+            self.sim.masters.skill_lookup(),
+            self.sim.logic.max_charm_skill_count,
+            self.sim.logic.max_slot_size,
+        ) {
+            Ok(charms) => charms,
+            Err(error) => {
+                self.status = format!("エラー: {}", error);
+                return;
+            }
+        };
+        let mut unknown_skills = Vec::new();
+        for charm in &charms {
+            for skill in &charm.skills {
+                if !self.sim.masters.is_skill_name(&skill.name)
+                    && !unknown_skills.iter().any(|name| name == &skill.name)
+                {
+                    unknown_skills.push(skill.name.clone());
+                }
+            }
+        }
+        let action = ConfirmAction::ImportCharms(CharmImport {
+            source: path,
+            charms,
+            unknown_skills,
+        });
+        let title = self.confirm_title(&action);
+        let message = self.confirm_message(&action);
+        self.confirm = Some(ConfirmDialog {
+            title,
+            message,
+            action,
+        });
     }
 
     fn add_charm(&mut self) {
@@ -1345,6 +1472,10 @@ impl App {
                     self.tab = tab;
                 }
             }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.add_space(6.0);
+                ui.label(format!("v{}", APP_VERSION));
+            });
         });
     }
 
@@ -1403,67 +1534,90 @@ impl App {
                     egui::CollapsingHeader::new(category)
                         .default_open(true)
                         .show(ui, |ui| {
-                            ui.horizontal_wrapped(|ui| {
-                                for name in names {
-                                    let choice =
-                                        self.skill_choices.entry(name.clone()).or_default();
-                                    let selected = choice.level != 0 || choice.fixed;
-                                    if selected {
-                                        ui.colored_label(egui::Color32::from_rgb(255, 140, 0), "●");
-                                    } else {
-                                        ui.label(" ");
+                            let spacing_x = ui.spacing().item_spacing.x;
+                            let skill_width = 210.0;
+                            let fix_width = 65.0;
+                            let entry_width = skill_width + spacing_x + fix_width;
+                            let columns = ((ui.available_width() + spacing_x)
+                                / (entry_width + spacing_x))
+                                .floor()
+                                .max(1.0) as usize;
+                            for row in names.chunks(columns) {
+                                ui.horizontal(|ui| {
+                                    for name in row {
+                                        let choice =
+                                            self.skill_choices.entry(name.clone()).or_default();
+                                        let selected = choice.level != 0 || choice.fixed;
+                                        let levels: &[(i32, String)] = self
+                                            .skill_levels
+                                            .get(name.as_str())
+                                            .map(|v| v.as_slice())
+                                            .unwrap_or(&[]);
+                                        let current = levels
+                                            .iter()
+                                            .find(|(level, _)| *level == choice.level)
+                                            .map(|(_, label)| label.clone())
+                                            .unwrap_or_else(|| {
+                                                format!("{}Lv{}", name, choice.level)
+                                            });
+                                        let mut current = egui::RichText::new(current);
+                                        if selected {
+                                            current =
+                                                current.color(egui::Color32::from_rgb(255, 140, 0));
+                                        }
+                                        ui.horizontal(|ui| {
+                                            egui::ComboBox::from_id_salt(("skilllevel", name))
+                                                .width(skill_width)
+                                                .truncate()
+                                                .selected_text(current)
+                                                .show_ui(ui, |ui| {
+                                                    for (level, label) in levels {
+                                                        if ui
+                                                            .selectable_label(
+                                                                choice.level == *level,
+                                                                label,
+                                                            )
+                                                            .clicked()
+                                                        {
+                                                            actions.push(Action::ApplySkill(
+                                                                name.clone(),
+                                                                *level,
+                                                                choice.fixed,
+                                                            ));
+                                                        }
+                                                    }
+                                                });
+                                            let fix_text =
+                                                if choice.fixed { "固定" } else { "以上" };
+                                            egui::ComboBox::from_id_salt(("skillfix", name))
+                                                .width(fix_width)
+                                                .selected_text(fix_text)
+                                                .show_ui(ui, |ui| {
+                                                    if ui
+                                                        .selectable_label(!choice.fixed, "以上")
+                                                        .clicked()
+                                                    {
+                                                        actions.push(Action::ApplySkill(
+                                                            name.clone(),
+                                                            choice.level,
+                                                            false,
+                                                        ));
+                                                    }
+                                                    if ui
+                                                        .selectable_label(choice.fixed, "固定")
+                                                        .clicked()
+                                                    {
+                                                        actions.push(Action::ApplySkill(
+                                                            name.clone(),
+                                                            choice.level,
+                                                            true,
+                                                        ));
+                                                    }
+                                                });
+                                        });
                                     }
-                                    let levels: &[(i32, String)] = self
-                                        .skill_levels
-                                        .get(name.as_str())
-                                        .map(|v| v.as_slice())
-                                        .unwrap_or(&[]);
-                                    let current = levels
-                                        .iter()
-                                        .find(|(level, _)| *level == choice.level)
-                                        .map(|(_, label)| label.clone())
-                                        .unwrap_or_else(|| format!("{}Lv{}", name, choice.level));
-                                    egui::ComboBox::from_id_salt(("skilllevel", name))
-                                        .width(210.0)
-                                        .selected_text(current)
-                                        .show_ui(ui, |ui| {
-                                            for (level, label) in levels {
-                                                if ui
-                                                    .selectable_label(choice.level == *level, label)
-                                                    .clicked()
-                                                {
-                                                    actions.push(Action::ApplySkill(
-                                                        name.clone(),
-                                                        *level,
-                                                        choice.fixed,
-                                                    ));
-                                                }
-                                            }
-                                        });
-                                    let fix_text = if choice.fixed { "固定" } else { "以上" };
-                                    egui::ComboBox::from_id_salt(("skillfix", name))
-                                        .width(55.0)
-                                        .selected_text(fix_text)
-                                        .show_ui(ui, |ui| {
-                                            if ui.selectable_label(!choice.fixed, "以上").clicked()
-                                            {
-                                                actions.push(Action::ApplySkill(
-                                                    name.clone(),
-                                                    choice.level,
-                                                    false,
-                                                ));
-                                            }
-                                            if ui.selectable_label(choice.fixed, "固定").clicked()
-                                            {
-                                                actions.push(Action::ApplySkill(
-                                                    name.clone(),
-                                                    choice.level,
-                                                    true,
-                                                ));
-                                            }
-                                        });
-                                }
-                            });
+                                });
+                            }
                         });
                 }
             });
@@ -2026,34 +2180,47 @@ impl App {
                 if ui.button("登録する").clicked() {
                     actions.push(Action::AddCharm);
                 }
+                ui.separator();
+                if ui.button("護石インポート").clicked() {
+                    actions.push(Action::ImportCharms);
+                }
             });
         let charms = self.sim.masters.additional_charms.clone();
         egui::ScrollArea::vertical()
             .id_salt("charm_list")
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                egui::Grid::new("charmgrid").striped(true).show(ui, |ui| {
-                    ui.strong("詳細");
-                    ui.strong("操作");
-                    ui.strong("");
-                    ui.end_row();
-                    for (index, charm) in charms.iter().enumerate() {
-                        ui.label(charm.disp_name());
-                        ui.horizontal(|ui| {
-                            if ui.small_button("削除").clicked() {
-                                actions.push(Action::DeleteCharm(charm.name.clone()));
-                            }
-                            if index > 0 && ui.small_button("上へ").clicked() {
-                                actions.push(Action::MoveCharm(index, index - 1));
-                            }
-                            if index + 1 < charms.len() && ui.small_button("下へ").clicked() {
-                                actions.push(Action::MoveCharm(index, index + 1));
-                            }
-                        });
-                        ui.label(charm_upper_text(charm));
-                        ui.end_row();
-                    }
-                });
+                egui::Frame::NONE
+                    .inner_margin(egui::Margin::symmetric(10, 4))
+                    .show(ui, |ui| {
+                        egui::Grid::new("charmgrid")
+                            .striped(true)
+                            .spacing([8.0, 6.0])
+                            .show(ui, |ui| {
+                                ui.strong("詳細");
+                                ui.strong("操作");
+                                ui.strong("");
+                                ui.end_row();
+                                for (index, charm) in charms.iter().enumerate() {
+                                    ui.label(charm.disp_name());
+                                    ui.horizontal(|ui| {
+                                        if ui.small_button("削除").clicked() {
+                                            actions.push(Action::DeleteCharm(charm.name.clone()));
+                                        }
+                                        if index > 0 && ui.small_button("上へ").clicked() {
+                                            actions.push(Action::MoveCharm(index, index - 1));
+                                        }
+                                        if index + 1 < charms.len()
+                                            && ui.small_button("下へ").clicked()
+                                        {
+                                            actions.push(Action::MoveCharm(index, index + 1));
+                                        }
+                                    });
+                                    ui.label(charm_upper_text(charm));
+                                    ui.end_row();
+                                }
+                            });
+                    });
             });
         for action in actions {
             self.apply_action(action);
@@ -2108,37 +2275,46 @@ impl App {
             .id_salt("artian_list")
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                egui::Grid::new("artiangrid").striped(true).show(ui, |ui| {
-                    ui.strong("武器種");
-                    ui.strong("名前");
-                    ui.strong("スキル");
-                    ui.strong("操作");
-                    ui.end_row();
-                    for (index, artian) in artians.iter().enumerate() {
-                        ui.label(artian.weapon_type.to_string());
-                        ui.label(artian.disp_name());
-                        ui.label(
-                            artian
-                                .skills
-                                .iter()
-                                .map(|s| s.name.clone())
-                                .collect::<Vec<_>>()
-                                .join(", "),
-                        );
-                        ui.horizontal(|ui| {
-                            if ui.small_button("削除").clicked() {
-                                actions.push(Action::DeleteArtian(artian.name.clone()));
-                            }
-                            if index > 0 && ui.small_button("上へ").clicked() {
-                                actions.push(Action::MoveArtian(index, index - 1));
-                            }
-                            if index + 1 < artians.len() && ui.small_button("下へ").clicked() {
-                                actions.push(Action::MoveArtian(index, index + 1));
-                            }
-                        });
-                        ui.end_row();
-                    }
-                });
+                egui::Frame::NONE
+                    .inner_margin(egui::Margin::symmetric(10, 4))
+                    .show(ui, |ui| {
+                        egui::Grid::new("artiangrid")
+                            .striped(true)
+                            .spacing([8.0, 6.0])
+                            .show(ui, |ui| {
+                                ui.strong("武器種");
+                                ui.strong("名前");
+                                ui.strong("スキル");
+                                ui.strong("操作");
+                                ui.end_row();
+                                for (index, artian) in artians.iter().enumerate() {
+                                    ui.label(artian.weapon_type.to_string());
+                                    ui.label(artian.disp_name());
+                                    ui.label(
+                                        artian
+                                            .skills
+                                            .iter()
+                                            .map(|s| s.name.clone())
+                                            .collect::<Vec<_>>()
+                                            .join(", "),
+                                    );
+                                    ui.horizontal(|ui| {
+                                        if ui.small_button("削除").clicked() {
+                                            actions.push(Action::DeleteArtian(artian.name.clone()));
+                                        }
+                                        if index > 0 && ui.small_button("上へ").clicked() {
+                                            actions.push(Action::MoveArtian(index, index - 1));
+                                        }
+                                        if index + 1 < artians.len()
+                                            && ui.small_button("下へ").clicked()
+                                        {
+                                            actions.push(Action::MoveArtian(index, index + 1));
+                                        }
+                                    });
+                                    ui.end_row();
+                                }
+                            });
+                    });
             });
         for action in actions {
             self.apply_action(action);
@@ -2357,7 +2533,7 @@ impl App {
                 ui.label("オリジナル: https://github.com/EXXXI/WildsSim (MIT License)");
                 ui.separator();
                 ui.columns(2, |columns| {
-                    columns[0].label(LICENSE_TEXT);
+                    columns[0].label(license_text());
                     columns[1].label(LICENSE_EXPLANATION);
                 });
                 ui.separator();
@@ -2416,6 +2592,9 @@ impl App {
                                 }
                                 ConfirmAction::DeleteMyCondition(index) => {
                                     ConfirmAction::DeleteMyCondition(*index)
+                                }
+                                ConfirmAction::ImportCharms(import) => {
+                                    ConfirmAction::ImportCharms(import.clone())
                                 }
                             });
                         }
@@ -2915,7 +3094,11 @@ fn install_fonts(ctx: &egui::Context) {
     }
 }
 
-const LICENSE_TEXT: &str = "■バージョン\n20260904.0\n\n■このシミュのライセンス\nMIT License\n\n■使わせていただいたOSS\n・Google OR-Tools (original)\nhttps://github.com/google/or-tools\n\n・CSV (original)\nhttps://github.com/stevehansen/csv/\n\n・Prism.Wpf (original)\nhttps://github.com/PrismLibrary/Prism\n\n・ReactiveProperty (original)\nhttps://github.com/runceel/ReactiveProperty\n\n・NLog (original)\nhttps://nlog-project.org/\n\n・DotNetKit.Wpf.AutoCompleteComboBox (original)\nhttps://github.com/vain0x/DotNetKit.Wpf.AutoCompleteComboBox/\n\n■Rust port\n・microlp\nhttps://github.com/Specy/microlp\n\n・egui / eframe\nhttps://github.com/emilk/egui\n\n・csv\nhttps://github.com/BurntSushi/rust-csv\n\n・serde_json\nhttps://github.com/serde-rs/json\n\n・rayon\nhttps://github.com/rayon-rs/rayon\n\n・uuid\nhttps://github.com/uuid-rs/uuid\n\n・rfd\nhttps://github.com/PolyMeilex/rfd\n\n■スペシャルサンクス\n・5chモンハン板シミュスレの方々\nhttps://github.com/13-480/lp-doc\n\n・先人のシミュ作成者様\n特に頑シミュ様に大きく影響を受けています";
+fn license_text() -> String {
+    format!("■バージョン\n{}{}", APP_VERSION, LICENSE_BODY)
+}
+
+const LICENSE_BODY: &str = "\n\n■このシミュのライセンス\nMIT License\n\n■使わせていただいたOSS\n・Google OR-Tools (original)\nhttps://github.com/google/or-tools\n\n・CSV (original)\nhttps://github.com/stevehansen/csv/\n\n・Prism.Wpf (original)\nhttps://github.com/PrismLibrary/Prism\n\n・ReactiveProperty (original)\nhttps://github.com/runceel/ReactiveProperty\n\n・NLog (original)\nhttps://nlog-project.org/\n\n・DotNetKit.Wpf.AutoCompleteComboBox (original)\nhttps://github.com/vain0x/DotNetKit.Wpf.AutoCompleteComboBox/\n\n■Rust port\n・microlp\nhttps://github.com/Specy/microlp\n\n・egui / eframe\nhttps://github.com/emilk/egui\n\n・csv\nhttps://github.com/BurntSushi/rust-csv\n\n・serde_json\nhttps://github.com/serde-rs/json\n\n・rayon\nhttps://github.com/rayon-rs/rayon\n\n・uuid\nhttps://github.com/uuid-rs/uuid\n\n・rfd\nhttps://github.com/PolyMeilex/rfd\n\n■スペシャルサンクス\n・5chモンハン板シミュスレの方々\nhttps://github.com/13-480/lp-doc\n\n・先人のシミュ作成者様\n特に頑シミュ様に大きく影響を受けています";
 
 const LICENSE_EXPLANATION: &str = "■ライセンスって何？\n普通にスキルシミュとして使う分には気にしないでOK\n\n■もっと詳しく\nこういう使い方までならOKだよ、ってのを定める取り決め\n今回のは大体こんな感じ\n・基本は好きに使ってOK\n・このシミュのせいで何か起きても開発者は責任取らんよ\n・改変や再配布するときだけはよく調べてルールに従ってね";
 
@@ -3042,5 +3225,12 @@ mod tests {
         assert_eq!(rows[0].cells[0].name.as_deref(), Some("h1"));
         assert_eq!(rows[0].cells[5].name.as_deref(), Some("c1"));
         assert_eq!(rows[0].cells[6].name, None);
+    }
+
+    #[test]
+    fn license_text_uses_app_version() {
+        let text = license_text();
+        assert!(text.starts_with(&format!("■バージョン\n{}", APP_VERSION)));
+        assert!(text.contains("■このシミュのライセンス"));
     }
 }
